@@ -1,0 +1,1444 @@
+# Project: Taskr (Panels‑style Task Manager)
+# Stack: Flutter + Firebase (Auth, Firestore, Storage) + Local Notifications
+# This update adds: Due/Start dates, Priority, Tags, Sorting, Basic Calendar view, Snooze.
+# Notes:
+# 1) Run `flutter create taskr` to scaffold, then replace the files below.
+# 2) Run `flutterfire configure` to set up Firebase (adds google-services files and firebase_options.dart).
+# 3) Add Android notification permission (see AndroidManifest snippet at the end).
+# 4) Build APK: `flutter build apk --release`.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# pubspec.yaml
+# ─────────────────────────────────────────────────────────────────────────────
+---
+name: taskr
+description: Minimalist task manager with subtasks, images, reminders, due dates, priority, tags, sorting, and calendar view.
+publish_to: 'none'
+version: 1.1.0+2
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.6
+  # Firebase
+  firebase_core: ^2.31.0
+  firebase_auth: ^4.19.6
+  cloud_firestore: ^4.17.5
+  firebase_storage: ^11.7.7
+  # Media + Utils
+  image_picker: ^1.1.2
+  uuid: ^4.4.0
+  intl: ^0.19.0
+  # Local notifications
+  flutter_local_notifications: ^17.2.1
+  timezone: ^0.9.3
+  flutter_native_timezone: ^2.0.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/
+---
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/main.dart
+# ─────────────────────────────────────────────────────────────────────────────
+import 'package:flutter/material.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'firebase_options.dart';
+import 'services/notifications_service.dart';
+import 'services/auth_service.dart';
+import 'screens/home_screen.dart';
+import 'screens/login_screen.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  await NotificationsService.instance.init();
+  runApp(const TaskrApp());
+}
+
+class TaskrApp extends StatelessWidget {
+  const TaskrApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final baseTheme = ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.light,
+      scaffoldBackgroundColor: Colors.white,
+      colorSchemeSeed: Colors.black,
+      textTheme: const TextTheme(
+        headlineSmall: TextStyle(fontWeight: FontWeight.w600),
+      ),
+      cardTheme: CardTheme(
+        color: Colors.white,
+        elevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: const BorderSide(color: Color(0xFFEFEFEF))),
+      ),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: Colors.white,
+        foregroundColor: Colors.black,
+        elevation: 0,
+        centerTitle: false,
+      ),
+      chipTheme: const ChipThemeData(
+        side: BorderSide(color: Color(0xFFEFEFEF)),
+      ),
+    );
+
+    return MaterialApp(
+      title: 'Taskr',
+      debugShowCheckedModeBanner: false,
+      theme: baseTheme,
+      home: StreamBuilder(
+        stream: AuthService.instance.authStateChanges,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Scaffold(body: Center(child: CircularProgressIndicator()));
+          }
+          if (snapshot.hasData) {
+            return const HomeScreen();
+          }
+          return const LoginScreen();
+        },
+      ),
+    );
+  }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/models/task.dart
+# ─────────────────────────────────────────────────────────────────────────────
+class TaskModel {
+  final String id;
+  final String ownerId;
+  final String title;
+  final String? description;
+  final String? imageUrl;
+  final List<String> members; // includes ownerId
+  final DateTime createdAt;
+  final DateTime? startAt;
+  final DateTime? dueAt;
+  final int priority; // 1=High,2=Med,3=Low
+  final List<String> tags;
+
+  TaskModel({
+    required this.id,
+    required this.ownerId,
+    required this.title,
+    this.description,
+    this.imageUrl,
+    required this.members,
+    required this.createdAt,
+    this.startAt,
+    this.dueAt,
+    this.priority = 3,
+    this.tags = const [],
+  });
+
+  Map<String, dynamic> toMap() => {
+        'ownerId': ownerId,
+        'title': title,
+        'description': description,
+        'imageUrl': imageUrl,
+        'members': members,
+        'createdAt': createdAt.millisecondsSinceEpoch,
+        'startAt': startAt?.millisecondsSinceEpoch,
+        'dueAt': dueAt?.millisecondsSinceEpoch,
+        'priority': priority,
+        'tags': tags,
+      };
+
+  factory TaskModel.fromMap(String id, Map<String, dynamic> map) => TaskModel(
+        id: id,
+        ownerId: map['ownerId'] as String,
+        title: map['title'] as String,
+        description: map['description'] as String?,
+        imageUrl: map['imageUrl'] as String?,
+        members: List<String>.from(map['members'] ?? const []),
+        createdAt: DateTime.fromMillisecondsSinceEpoch((map['createdAt'] ?? 0) as int),
+        startAt: map['startAt'] != null ? DateTime.fromMillisecondsSinceEpoch(map['startAt'] as int) : null,
+        dueAt: map['dueAt'] != null ? DateTime.fromMillisecondsSinceEpoch(map['dueAt'] as int) : null,
+        priority: (map['priority'] as int?) ?? 3,
+        tags: List<String>.from(map['tags'] ?? const []),
+      );
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/models/subtask.dart
+# ─────────────────────────────────────────────────────────────────────────────
+class SubtaskModel {
+  final String id;
+  final String title;
+  final String? description;
+  final String? imageUrl;
+  final DateTime? reminderAt;
+  final bool isDone;
+  final DateTime? startAt;
+  final DateTime? dueAt;
+  final int? priority; // 1..3
+  final List<String>? tags;
+
+  SubtaskModel({
+    required this.id,
+    required this.title,
+    this.description,
+    this.imageUrl,
+    this.reminderAt,
+    required this.isDone,
+    this.startAt,
+    this.dueAt,
+    this.priority,
+    this.tags,
+  });
+
+  Map<String, dynamic> toMap() => {
+        'title': title,
+        'description': description,
+        'imageUrl': imageUrl,
+        'reminderAt': reminderAt?.millisecondsSinceEpoch,
+        'isDone': isDone,
+        'startAt': startAt?.millisecondsSinceEpoch,
+        'dueAt': dueAt?.millisecondsSinceEpoch,
+        'priority': priority,
+        'tags': tags,
+      };
+
+  factory SubtaskModel.fromMap(String id, Map<String, dynamic> map) => SubtaskModel(
+        id: id,
+        title: map['title'] as String,
+        description: map['description'] as String?,
+        imageUrl: map['imageUrl'] as String?,
+        reminderAt: map['reminderAt'] != null
+            ? DateTime.fromMillisecondsSinceEpoch(map['reminderAt'] as int)
+            : null,
+        isDone: (map['isDone'] as bool?) ?? false,
+        startAt: map['startAt'] != null ? DateTime.fromMillisecondsSinceEpoch(map['startAt'] as int) : null,
+        dueAt: map['dueAt'] != null ? DateTime.fromMillisecondsSinceEpoch(map['dueAt'] as int) : null,
+        priority: (map['priority'] as int?),
+        tags: map['tags'] != null ? List<String>.from(map['tags']) : null,
+      );
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/services/auth_service.dart (unchanged)
+# ─────────────────────────────────────────────────────────────────────────────
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+
+class AuthService {
+  AuthService._();
+  static final AuthService instance = AuthService._();
+
+  final _auth = FirebaseAuth.instance;
+  final _db = FirebaseFirestore.instance;
+
+  Stream<User?> get authStateChanges => _auth.authStateChanges();
+  User? get currentUser => _auth.currentUser;
+
+  Future<void> _ensureUserDoc(User user) async {
+    final ref = _db.collection('users').doc(user.uid);
+    await ref.set({
+      'email': user.email,
+      'displayName': user.displayName,
+      'createdAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  Future<void> signUp(String email, String password) async {
+    final cred = await _auth.createUserWithEmailAndPassword(email: email, password: password);
+    await _ensureUserDoc(cred.user!);
+  }
+
+  Future<void> signIn(String email, String password) async {
+    final cred = await _auth.signInWithEmailAndPassword(email: email, password: password);
+    await _ensureUserDoc(cred.user!);
+  }
+
+  Future<void> signOut() => _auth.signOut();
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/services/firestore_service.dart
+# ─────────────────────────────────────────────────────────────────────────────
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import '../models/task.dart';
+import '../models/subtask.dart';
+
+class FirestoreService {
+  FirestoreService._();
+  static final FirestoreService instance = FirestoreService._();
+
+  final _db = FirebaseFirestore.instance;
+  final _auth = FirebaseAuth.instance;
+
+  String get _uid => _auth.currentUser!.uid;
+
+  Stream<List<TaskModel>> myTasks() {
+    // Fetch and client-sort to support multiple sort modes without many indexes
+    return _db
+        .collection('tasks')
+        .where('members', arrayContains: _uid)
+        .orderBy('createdAt', descending: true)
+        .snapshots()
+        .map((s) => s.docs.map((d) => TaskModel.fromMap(d.id, d.data())).toList());
+  }
+
+  Stream<List<SubtaskModel>> subtasks(String taskId) {
+    return _db
+        .collection('tasks')
+        .doc(taskId)
+        .collection('subtasks')
+        .orderBy('title')
+        .snapshots()
+        .map((s) => s.docs.map((d) => SubtaskModel.fromMap(d.id, d.data())).toList());
+  }
+
+  Future<String> createTask({
+    required String title,
+    String? description,
+    String? imageUrl,
+    DateTime? startAt,
+    DateTime? dueAt,
+    int priority = 3,
+    List<String> tags = const [],
+  }) async {
+    final ref = _db.collection('tasks').doc();
+    await ref.set({
+      'ownerId': _uid,
+      'title': title,
+      'description': description,
+      'imageUrl': imageUrl,
+      'members': [_uid],
+      'createdAt': DateTime.now().millisecondsSinceEpoch,
+      'startAt': startAt?.millisecondsSinceEpoch,
+      'dueAt': dueAt?.millisecondsSinceEpoch,
+      'priority': priority,
+      'tags': tags,
+    });
+    return ref.id;
+  }
+
+  Future<void> updateTask(
+    String taskId, {
+    required String title,
+    String? description,
+    String? imageUrl,
+    DateTime? startAt,
+    DateTime? dueAt,
+    int? priority,
+    List<String>? tags,
+  }) {
+    return _db.collection('tasks').doc(taskId).update({
+      'title': title,
+      'description': description,
+      'imageUrl': imageUrl,
+      'startAt': startAt?.millisecondsSinceEpoch,
+      'dueAt': dueAt?.millisecondsSinceEpoch,
+      if (priority != null) 'priority': priority,
+      if (tags != null) 'tags': tags,
+    });
+  }
+
+  Future<void> deleteTask(String taskId) async {
+    final subs = await _db.collection('tasks').doc(taskId).collection('subtasks').get();
+    for (final d in subs.docs) {
+      await d.reference.delete();
+    }
+    await _db.collection('tasks').doc(taskId).delete();
+  }
+
+  Future<String> addSubtask(
+    String taskId, {
+    required String title,
+    String? description,
+    String? imageUrl,
+    DateTime? reminderAt,
+    DateTime? startAt,
+    DateTime? dueAt,
+    int? priority,
+    List<String>? tags,
+  }) async {
+    final ref = _db.collection('tasks').doc(taskId).collection('subtasks').doc();
+    await ref.set({
+      'title': title,
+      'description': description,
+      'imageUrl': imageUrl,
+      'reminderAt': reminderAt?.millisecondsSinceEpoch,
+      'isDone': false,
+      'startAt': startAt?.millisecondsSinceEpoch,
+      'dueAt': dueAt?.millisecondsSinceEpoch,
+      'priority': priority,
+      'tags': tags,
+    });
+    return ref.id;
+  }
+
+  Future<void> updateSubtask(
+    String taskId,
+    String subtaskId, {
+    required String title,
+    String? description,
+    String? imageUrl,
+    DateTime? reminderAt,
+    DateTime? startAt,
+    DateTime? dueAt,
+    int? priority,
+    List<String>? tags,
+  }) async {
+    await _db.collection('tasks').doc(taskId).collection('subtasks').doc(subtaskId).update({
+      'title': title,
+      'description': description,
+      'imageUrl': imageUrl,
+      'reminderAt': reminderAt?.millisecondsSinceEpoch,
+      'startAt': startAt?.millisecondsSinceEpoch,
+      'dueAt': dueAt?.millisecondsSinceEpoch,
+      'priority': priority,
+      'tags': tags,
+    });
+  }
+
+  Future<void> toggleSubtaskDone(String taskId, String subtaskId, bool isDone) async {
+    await _db.collection('tasks').doc(taskId).collection('subtasks').doc(subtaskId).update({'isDone': isDone});
+  }
+
+  Future<void> addMemberByEmail(String taskId, String email) async {
+    final q = await _db.collection('users').where('email', isEqualTo: email).limit(1).get();
+    if (q.docs.isEmpty) throw Exception('No user registered with that email');
+    final uid = q.docs.first.id;
+    await _db.collection('tasks').doc(taskId).update({
+      'members': FieldValue.arrayUnion([uid])
+    });
+  }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/services/storage_service.dart (unchanged)
+# ─────────────────────────────────────────────────────────────────────────────
+import 'dart:io';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:uuid/uuid.dart';
+
+class StorageService {
+  StorageService._();
+  static final StorageService instance = StorageService._();
+
+  final _storage = FirebaseStorage.instance;
+  final _uuid = const Uuid();
+
+  Future<String> uploadTaskImage(String taskId, File file, {String? subtaskId}) async {
+    final id = _uuid.v4();
+    final path = subtaskId == null
+        ? 'tasks/$taskId/$id.jpg'
+        : 'tasks/$taskId/subtasks/$subtaskId/$id.jpg';
+    final ref = _storage.ref().child(path);
+    await ref.putFile(file, SettableMetadata(contentType: 'image/jpeg'));
+    return await ref.getDownloadURL();
+  }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/services/notifications_service.dart (adds cancelAll + simple snooze helper)
+# ─────────────────────────────────────────────────────────────────────────────
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_native_timezone/flutter_native_timezone.dart';
+import 'package:timezone/data/latest_all.dart' as tz;
+import 'package:timezone/timezone.dart' as tz;
+import 'dart:io';
+
+class NotificationsService {
+  NotificationsService._();
+  static final NotificationsService instance = NotificationsService._();
+
+  final _plugin = FlutterLocalNotificationsPlugin();
+
+  Future<void> init() async {
+    const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+    const initSettings = InitializationSettings(android: androidInit, iOS: DarwinInitializationSettings());
+    await _plugin.initialize(initSettings);
+
+    if (Platform.isAndroid) {
+      await _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.requestPermission();
+    }
+
+    tz.initializeTimeZones();
+    final localName = await FlutterNativeTimezone.getLocalTimezone();
+    tz.setLocalLocation(tz.getLocation(localName));
+  }
+
+  Future<void> schedule(int id, DateTime when, {required String title, required String body}) async {
+    final tzTime = tz.TZDateTime.from(when, tz.local);
+    await _plugin.zonedSchedule(
+      id,
+      title,
+      body,
+      tzTime,
+      const NotificationDetails(
+        android: AndroidNotificationDetails(
+          'taskr_channel',
+          'Task Reminders',
+          channelDescription: 'Reminders for subtasks',
+          importance: Importance.max,
+          priority: Priority.high,
+        ),
+        iOS: DarwinNotificationDetails(),
+      ),
+      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+      uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+      matchDateTimeComponents: DateTimeComponents.dateAndTime,
+    );
+  }
+
+  Future<void> cancel(int id) => _plugin.cancel(id);
+  Future<void> cancelAll() => _plugin.cancelAll();
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/screens/login_screen.dart (unchanged UI)
+# ─────────────────────────────────────────────────────────────────────────────
+import 'package:flutter/material.dart';
+import '../services/auth_service.dart';
+
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final _email = TextEditingController();
+  final _password = TextEditingController();
+  bool _isSignUp = false;
+  bool _loading = false;
+  String? _error;
+
+  Future<void> _submit() async {
+    setState(() { _loading = true; _error = null; });
+    try {
+      if (_isSignUp) {
+        await AuthService.instance.signUp(_email.text.trim(), _password.text);
+      } else {
+        await AuthService.instance.signIn(_email.text.trim(), _password.text);
+      }
+    } catch (e) {
+      setState(() { _error = e.toString(); });
+    } finally {
+      if (mounted) setState(() { _loading = false; });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('Taskr', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 24),
+                TextField(
+                  controller: _email,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(labelText: 'Email', border: OutlineInputBorder()),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _password,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: 'Password', border: OutlineInputBorder()),
+                ),
+                if (_error != null) ...[
+                  const SizedBox(height: 12),
+                  Text(_error!, style: const TextStyle(color: Colors.red)),
+                ],
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: _loading ? null : _submit,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(_isSignUp ? 'Create account' : 'Sign in'),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextButton(
+                  onPressed: _loading ? null : () => setState(() => _isSignUp = !_isSignUp),
+                  child: Text(_isSignUp ? 'Have an account? Sign in' : 'New here? Create an account'),
+                )
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/screens/home_screen.dart (adds sorting, tags/priority/dates in create sheet, Calendar)
+# ─────────────────────────────────────────────────────────────────────────────
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:intl/intl.dart';
+import '../services/auth_service.dart';
+import '../services/firestore_service.dart';
+import '../services/storage_service.dart';
+import '../models/task.dart';
+import 'task_detail_screen.dart';
+import 'calendar_screen.dart';
+
+enum TaskSort { due, priority, created }
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  TaskSort _sort = TaskSort.due;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Your Tasks'),
+        actions: [
+          IconButton(
+            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const CalendarScreen())),
+            icon: const Icon(Icons.calendar_month),
+            tooltip: 'Calendar',
+          ),
+          PopupMenuButton<TaskSort>(
+            onSelected: (v) => setState(() => _sort = v),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: TaskSort.due, child: Text('Sort by Due date')),
+              PopupMenuItem(value: TaskSort.priority, child: Text('Sort by Priority')),
+              PopupMenuItem(value: TaskSort.created, child: Text('Sort by Created')),
+            ],
+            icon: const Icon(Icons.sort),
+          ),
+          IconButton(
+            onPressed: () => AuthService.instance.signOut(),
+            icon: const Icon(Icons.logout),
+            tooltip: 'Sign out',
+          )
+        ],
+      ),
+      body: StreamBuilder<List<TaskModel>>(
+        stream: FirestoreService.instance.myTasks(),
+        builder: (context, snap) {
+          if (!snap.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          var tasks = snap.data!;
+          tasks = _clientSort(tasks);
+          if (tasks.isEmpty) {
+            return const Center(child: Text('No tasks yet. Tap + to add.'));
+          }
+          return ListView.separated(
+            padding: const EdgeInsets.all(16),
+            itemCount: tasks.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 12),
+            itemBuilder: (context, i) {
+              final t = tasks[i];
+              return GestureDetector(
+                onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => TaskDetailScreen(task: t))),
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(child: Text(t.title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600))),
+                                  _PriorityDot(value: t.priority),
+                                ],
+                              ),
+                              if (t.description != null && t.description!.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 4),
+                                  child: Text(t.description!, maxLines: 2, overflow: TextOverflow.ellipsis),
+                                ),
+                              const SizedBox(height: 6),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: -6,
+                                children: [
+                                  if (t.dueAt != null)
+                                    _Pill(icon: Icons.event, label: DateFormat('EEE d MMM').format(t.dueAt!.toLocal())),
+                                  for (final tag in t.tags)
+                                    Chip(label: Text('#$tag'), visualDensity: VisualDensity.compact),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        const Icon(Icons.chevron_right),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () async {
+          await showModalBottomSheet(
+            context: context,
+            isScrollControlled: true,
+            builder: (_) => const _CreateTaskSheet(),
+          );
+        },
+        child: const Icon(Icons.add),
+      ),
+    );
+  }
+
+  List<TaskModel> _clientSort(List<TaskModel> input) {
+    switch (_sort) {
+      case TaskSort.due:
+        input.sort((a, b) {
+          final ad = a.dueAt?.millisecondsSinceEpoch ?? 1 << 62;
+          final bd = b.dueAt?.millisecondsSinceEpoch ?? 1 << 62;
+          if (ad != bd) return ad.compareTo(bd);
+          return a.priority.compareTo(b.priority);
+        });
+        break;
+      case TaskSort.priority:
+        input.sort((a, b) => a.priority.compareTo(b.priority));
+        break;
+      case TaskSort.created:
+        input.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        break;
+    }
+    return input;
+  }
+}
+
+class _Pill extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  const _Pill({required this.icon, required this.label});
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: const Color(0xFFEFEFEF)),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [Icon(icon, size: 14), const SizedBox(width: 4), Text(label)])
+    );
+  }
+}
+
+class _PriorityDot extends StatelessWidget {
+  final int value; // 1..3
+  const _PriorityDot({required this.value});
+  @override
+  Widget build(BuildContext context) {
+    final size = 10.0;
+    return Row(children: List.generate(3, (i) => Container(
+      margin: const EdgeInsets.only(left: 4),
+      width: size, height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: i < (4 - value) ? Colors.black : Colors.transparent,
+        border: Border.all(color: const Color(0xFFCCCCCC)),
+      ),
+    )));
+  }
+}
+
+class _CreateTaskSheet extends StatefulWidget {
+  const _CreateTaskSheet();
+
+  @override
+  State<_CreateTaskSheet> createState() => _CreateTaskSheetState();
+}
+
+class _CreateTaskSheetState extends State<_CreateTaskSheet> {
+  final _title = TextEditingController();
+  final _desc = TextEditingController();
+  final _tags = TextEditingController();
+  File? _image;
+  bool _saving = false;
+  int _priority = 3;
+  DateTime? _dueAt;
+  DateTime? _startAt;
+
+  Future<void> _pickImage() async {
+    final x = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 80);
+    if (x != null) setState(() => _image = File(x.path));
+  }
+
+  Future<void> _pickDate({required bool isDue}) async {
+    final now = DateTime.now();
+    final d = await showDatePicker(context: context, firstDate: now, lastDate: DateTime(now.year + 5), initialDate: now);
+    if (d == null) return;
+    final t = await showTimePicker(context: context, initialTime: const TimeOfDay(hour: 9, minute: 0));
+    if (t == null) return;
+    final when = DateTime(d.year, d.month, d.day, t.hour, t.minute);
+    setState(() { if (isDue) _dueAt = when; else _startAt = when; });
+  }
+
+  Future<void> _save() async {
+    if (_title.text.trim().isEmpty) return;
+    setState(() => _saving = true);
+    try {
+      final tags = _tags.text
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      String? imageUrl;
+      final id = await FirestoreService.instance.createTask(
+        title: _title.text.trim(),
+        description: _desc.text.trim().isEmpty ? null : _desc.text.trim(),
+        startAt: _startAt,
+        dueAt: _dueAt,
+        priority: _priority,
+        tags: tags,
+      );
+      if (_image != null) {
+        imageUrl = await StorageService.instance.uploadTaskImage(id, _image!);
+        await FirestoreService.instance.updateTask(id,
+          title: _title.text.trim(),
+          description: _desc.text.trim().isEmpty ? null : _desc.text.trim(),
+          imageUrl: imageUrl,
+          startAt: _startAt,
+          dueAt: _dueAt,
+          priority: _priority,
+          tags: tags,
+        );
+      }
+      if (mounted) Navigator.pop(context);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('New Task', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 12),
+              TextField(controller: _title, decoration: const InputDecoration(labelText: 'Title', border: OutlineInputBorder())),
+              const SizedBox(height: 12),
+              TextField(controller: _desc, maxLines: 3, decoration: const InputDecoration(labelText: 'Description (optional)', border: OutlineInputBorder())),
+              const SizedBox(height: 12),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                OutlinedButton.icon(onPressed: _pickImage, icon: const Icon(Icons.image_outlined), label: const Text('Add image')),
+                OutlinedButton.icon(onPressed: () => _pickDate(isDue: false), icon: const Icon(Icons.play_arrow), label: Text(_startAt==null? 'Start date' : DateFormat('d MMM, h:mm a').format(_startAt!))),
+                OutlinedButton.icon(onPressed: () => _pickDate(isDue: true), icon: const Icon(Icons.event), label: Text(_dueAt==null? 'Due date' : DateFormat('d MMM, h:mm a').format(_dueAt!))),
+              ]),
+              const SizedBox(height: 12),
+              Row(children:[
+                const Text('Priority'),
+                const SizedBox(width: 12),
+                DropdownButton<int>(value: _priority, items: const [
+                  DropdownMenuItem(value: 1, child: Text('High')),
+                  DropdownMenuItem(value: 2, child: Text('Medium')),
+                  DropdownMenuItem(value: 3, child: Text('Low')),
+                ], onChanged: (v){ if(v!=null) setState(()=>_priority=v); }),
+              ]),
+              const SizedBox(height: 12),
+              TextField(controller: _tags, decoration: const InputDecoration(labelText: 'Tags (comma separated)', border: OutlineInputBorder())),
+              const SizedBox(height: 16),
+              FilledButton(onPressed: _saving ? null : _save, child: const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('Create'))),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/screens/task_detail_screen.dart (adds due/start, priority, tags for subtasks, snooze)
+# ─────────────────────────────────────────────────────────────────────────────
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:intl/intl.dart';
+import '../models/task.dart';
+import '../models/subtask.dart';
+import '../services/firestore_service.dart';
+import '../services/storage_service.dart';
+import '../services/notifications_service.dart';
+
+class TaskDetailScreen extends StatelessWidget {
+  final TaskModel task;
+  const TaskDetailScreen({super.key, required this.task});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(task.title),
+        actions: [
+          IconButton(
+            tooltip: 'Share task',
+            onPressed: () => _showShareDialog(context, task.id),
+            icon: const Icon(Icons.person_add_alt_1),
+          ),
+          IconButton(
+            tooltip: 'Delete task',
+            onPressed: () async {
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (_) => AlertDialog(
+                  title: const Text('Delete Task?'),
+                  content: const Text('This will remove the task and all its subtasks.'),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+                    FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
+                  ],
+                ),
+              );
+              if (ok == true) {
+                await FirestoreService.instance.deleteTask(task.id);
+                if (context.mounted) Navigator.pop(context);
+              }
+            },
+            icon: const Icon(Icons.delete_outline),
+          ),
+        ],
+      ),
+      body: StreamBuilder<List<SubtaskModel>>(
+        stream: FirestoreService.instance.subtasks(task.id),
+        builder: (context, snap) {
+          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          final subs = snap.data!;
+          final incompleteFirst = [...subs]..sort((a,b){
+            if (a.isDone != b.isDone) return a.isDone ? 1 : -1; // incomplete first
+            final ad = a.dueAt?.millisecondsSinceEpoch ?? 1<<62;
+            final bd = b.dueAt?.millisecondsSinceEpoch ?? 1<<62;
+            return ad.compareTo(bd);
+          });
+          return ListView.separated(
+            padding: const EdgeInsets.all(16),
+            itemCount: incompleteFirst.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 10),
+            itemBuilder: (context, i) {
+              final s = incompleteFirst[i];
+              return Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Checkbox(
+                        value: s.isDone,
+                        onChanged: (v) => FirestoreService.instance.toggleSubtaskDone(task.id, s.id, v ?? false),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(children:[
+                              Expanded(child: Text(s.title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
+                              _PriorityBadge(value: s.priority ?? 3),
+                            ]),
+                            if (s.description != null && s.description!.isNotEmpty)
+                              Padding(padding: const EdgeInsets.only(top: 4), child: Text(s.description!)),
+                            Wrap(spacing: 6, runSpacing: -6, children: [
+                              if (s.dueAt != null)
+                                _Pill(icon: Icons.event, label: DateFormat('EEE d MMM • h:mm a').format(s.dueAt!.toLocal())),
+                              if (s.startAt != null)
+                                _Pill(icon: Icons.play_arrow, label: DateFormat('d MMM, h:mm a').format(s.startAt!.toLocal())),
+                              for (final tag in s.tags ?? const []) Chip(label: Text('#$tag'), visualDensity: VisualDensity.compact),
+                            ]),
+                            if (s.imageUrl != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(12),
+                                  child: Image.network(s.imageUrl!, height: 140, width: double.infinity, fit: BoxFit.cover),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuButton<String>(
+                        onSelected: (v) async {
+                          if (v == 'edit') {
+                            await _showEditSubtask(context, task.id, s);
+                          } else if (v == 'reminder') {
+                            await _pickReminder(context, task.id, s);
+                          } else if (v == 'snooze1h') {
+                            await _snooze(context, task.id, s, const Duration(hours: 1));
+                          } else if (v == 'snooze1d') {
+                            await _snooze(context, task.id, s, const Duration(days: 1));
+                          } else if (v == 'image') {
+                            await _pickImage(context, task.id, s.id);
+                          }
+                        },
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(value: 'edit', child: Text('Edit')),
+                          PopupMenuItem(value: 'reminder', child: Text('Add/Edit reminder')),
+                          PopupMenuItem(value: 'snooze1h', child: Text('Snooze +1 hour')),
+                          PopupMenuItem(value: 'snooze1d', child: Text('Snooze +1 day')),
+                          PopupMenuItem(value: 'image', child: Text('Add/Change image')),
+                        ],
+                      )
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => _showCreateSubtask(context, task.id),
+        child: const Icon(Icons.add_task),
+      ),
+    );
+  }
+}
+
+Future<void> _showShareDialog(BuildContext context, String taskId) async {
+  final emailCtl = TextEditingController();
+  await showDialog(
+    context: context,
+    builder: (_) => AlertDialog(
+      title: const Text('Add collaborator'),
+      content: TextField(controller: emailCtl, decoration: const InputDecoration(labelText: 'Their email', border: OutlineInputBorder())),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(
+          onPressed: () async {
+            try {
+              await FirestoreService.instance.addMemberByEmail(taskId, emailCtl.text.trim());
+              if (context.mounted) Navigator.pop(context);
+            } catch (e) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
+              }
+            }
+          },
+          child: const Text('Add'),
+        )
+      ],
+    ),
+  );
+}
+
+Future<void> _showCreateSubtask(BuildContext context, String taskId) async {
+  final title = TextEditingController();
+  final desc = TextEditingController();
+  final tagsCtl = TextEditingController();
+  int priority = 3;
+  DateTime? dueAt; DateTime? startAt; File? picked;
+
+  Future<void> pickDT(bool isDue) async {
+    final now = DateTime.now();
+    final d = await showDatePicker(context: context, firstDate: now, lastDate: DateTime(now.year + 5), initialDate: now);
+    if (d == null) return;
+    final t = await showTimePicker(context: context, initialTime: const TimeOfDay(hour: 9, minute: 0));
+    if (t == null) return;
+    final when = DateTime(d.year, d.month, d.day, t.hour, t.minute);
+    if (isDue) { dueAt = when; } else { startAt = when; }
+  }
+
+  await showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    builder: (_) => Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('New Subtask', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 12),
+              TextField(controller: title, decoration: const InputDecoration(labelText: 'Title', border: OutlineInputBorder())),
+              const SizedBox(height: 12),
+              TextField(controller: desc, maxLines: 3, decoration: const InputDecoration(labelText: 'Description', border: OutlineInputBorder())),
+              const SizedBox(height: 12),
+              Wrap(spacing: 8, children: [
+                OutlinedButton.icon(
+                  onPressed: () async { final x = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 80); if (x != null) picked = File(x.path); },
+                  icon: const Icon(Icons.image_outlined), label: const Text('Add image'),
+                ),
+                OutlinedButton.icon(onPressed: () => pickDT(false), icon: const Icon(Icons.play_arrow), label: const Text('Start date')),
+                OutlinedButton.icon(onPressed: () => pickDT(true), icon: const Icon(Icons.event), label: const Text('Due date')),
+              ]),
+              const SizedBox(height: 12),
+              Row(children:[
+                const Text('Priority'), const SizedBox(width: 12),
+                DropdownButton<int>(value: priority, items: const [
+                  DropdownMenuItem(value: 1, child: Text('High')),
+                  DropdownMenuItem(value: 2, child: Text('Medium')),
+                  DropdownMenuItem(value: 3, child: Text('Low')),
+                ], onChanged: (v){ if(v!=null) priority=v; }),
+              ]),
+              const SizedBox(height: 12),
+              TextField(controller: tagsCtl, decoration: const InputDecoration(labelText: 'Tags (comma separated)', border: OutlineInputBorder())),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () async {
+                  if (title.text.trim().isEmpty) return;
+                  final tags = tagsCtl.text.split(',').map((e)=>e.trim()).where((e)=>e.isNotEmpty).toList();
+                  String? imageUrl;
+                  final subId = await FirestoreService.instance.addSubtask(
+                    taskId,
+                    title: title.text.trim(),
+                    description: desc.text.trim().isEmpty ? null : desc.text.trim(),
+                    startAt: startAt,
+                    dueAt: dueAt,
+                    priority: priority,
+                    tags: tags,
+                  );
+                  if (picked != null) {
+                    imageUrl = await StorageService.instance.uploadTaskImage(taskId, picked!, subtaskId: subId);
+                    await FirestoreService.instance.updateSubtask(taskId, subId,
+                      title: title.text.trim(), description: desc.text.trim().isEmpty ? null : desc.text.trim(), imageUrl: imageUrl,
+                      startAt: startAt, dueAt: dueAt, priority: priority, tags: tags,
+                    );
+                  }
+                  if (context.mounted) Navigator.pop(context);
+                },
+                child: const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('Create')),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Future<void> _showEditSubtask(BuildContext context, String taskId, SubtaskModel s) async {
+  final title = TextEditingController(text: s.title);
+  final desc = TextEditingController(text: s.description ?? '');
+  final tagsCtl = TextEditingController(text: (s.tags ?? const []).join(', '));
+  int priority = s.priority ?? 3;
+  DateTime? startAt = s.startAt; DateTime? dueAt = s.dueAt;
+
+  Future<void> pickDT(bool isDue) async {
+    final now = DateTime.now();
+    final d = await showDatePicker(context: context, firstDate: now, lastDate: DateTime(now.year + 5), initialDate: (isDue? dueAt : startAt) ?? now);
+    if (d == null) return;
+    final t = await showTimePicker(context: context, initialTime: TimeOfDay.fromDateTime((isDue? dueAt : startAt) ?? DateTime(now.year, now.month, now.day, 9)));
+    if (t == null) return;
+    final when = DateTime(d.year, d.month, d.day, t.hour, t.minute);
+    if (isDue) { dueAt = when; } else { startAt = when; }
+  }
+
+  await showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    builder: (_) => Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('Edit Subtask', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 12),
+              TextField(controller: title, decoration: const InputDecoration(labelText: 'Title', border: OutlineInputBorder())),
+              const SizedBox(height: 12),
+              TextField(controller: desc, maxLines: 3, decoration: const InputDecoration(labelText: 'Description', border: OutlineInputBorder())),
+              const SizedBox(height: 12),
+              Wrap(spacing: 8, children: [
+                OutlinedButton.icon(onPressed: () => pickDT(false), icon: const Icon(Icons.play_arrow), label: Text(startAt==null? 'Start date' : DateFormat('d MMM, h:mm a').format(startAt!))),
+                OutlinedButton.icon(onPressed: () => pickDT(true), icon: const Icon(Icons.event), label: Text(dueAt==null? 'Due date' : DateFormat('d MMM, h:mm a').format(dueAt!))),
+              ]),
+              const SizedBox(height: 12),
+              Row(children:[
+                const Text('Priority'), const SizedBox(width: 12),
+                DropdownButton<int>(value: priority, items: const [
+                  DropdownMenuItem(value: 1, child: Text('High')),
+                  DropdownMenuItem(value: 2, child: Text('Medium')),
+                  DropdownMenuItem(value: 3, child: Text('Low')),
+                ], onChanged: (v){ if(v!=null) priority=v; }),
+              ]),
+              const SizedBox(height: 12),
+              TextField(controller: tagsCtl, decoration: const InputDecoration(labelText: 'Tags (comma separated)', border: OutlineInputBorder())),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () async {
+                  final tags = tagsCtl.text.split(',').map((e)=>e.trim()).where((e)=>e.isNotEmpty).toList();
+                  await FirestoreService.instance.updateSubtask(taskId, s.id,
+                    title: title.text.trim(), description: desc.text.trim().isEmpty ? null : desc.text.trim(), imageUrl: s.imageUrl,
+                    startAt: startAt, dueAt: dueAt, priority: priority, tags: tags, reminderAt: s.reminderAt,
+                  );
+                  if (context.mounted) Navigator.pop(context);
+                },
+                child: const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('Save')),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Future<void> _pickReminder(BuildContext context, String taskId, SubtaskModel s) async {
+  DateTime now = DateTime.now();
+  final date = await showDatePicker(context: context, firstDate: now, lastDate: DateTime(now.year + 5), initialDate: s.reminderAt ?? now);
+  if (date == null) return;
+  final time = await showTimePicker(context: context, initialTime: TimeOfDay.fromDateTime(s.reminderAt ?? now.add(const Duration(minutes: 10))));
+  if (time == null) return;
+  final when = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+
+  await FirestoreService.instance.updateSubtask(taskId, s.id, title: s.title, description: s.description, imageUrl: s.imageUrl, reminderAt: when, startAt: s.startAt, dueAt: s.dueAt, priority: s.priority, tags: s.tags);
+
+  final id = s.id.hashCode & 0x7fffffff;
+  await NotificationsService.instance.schedule(id, when, title: 'Reminder: ${s.title}', body: 'Task due');
+  if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Reminder set for ${DateFormat('EEE, d MMM • h:mm a').format(when)}')));
+  }
+}
+
+Future<void> _snooze(BuildContext context, String taskId, SubtaskModel s, Duration delta) async {
+  final when = DateTime.now().add(delta);
+  await FirestoreService.instance.updateSubtask(taskId, s.id, title: s.title, description: s.description, imageUrl: s.imageUrl, reminderAt: when, startAt: s.startAt, dueAt: s.dueAt, priority: s.priority, tags: s.tags);
+  final id = s.id.hashCode & 0x7fffffff;
+  await NotificationsService.instance.schedule(id, when, title: 'Reminder: ${s.title}', body: 'Snoozed');
+  if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Snoozed to ${DateFormat('EEE, d MMM • h:mm a').format(when)}')));
+  }
+}
+
+Future<void> _pickImage(BuildContext context, String taskId, String subtaskId) async {
+  final x = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 80);
+  if (x == null) return;
+  final url = await StorageService.instance.uploadTaskImage(taskId, File(x.path), subtaskId: subtaskId);
+  await FirestoreService.instance.updateSubtask(taskId, subtaskId, title: '', description: null, imageUrl: url);
+}
+
+class _PriorityBadge extends StatelessWidget {
+  final int value; // 1..3
+  const _PriorityBadge({required this.value});
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(border: Border.all(color: const Color(0xFFE0E0E0)), borderRadius: BorderRadius.circular(999)),
+      child: Text(value==1? 'High' : value==2? 'Med' : 'Low'),
+    );
+  }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# lib/screens/calendar_screen.dart (basic month + agenda)
+# ─────────────────────────────────────────────────────────────────────────────
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import '../services/firestore_service.dart';
+import '../models/task.dart';
+
+class CalendarScreen extends StatefulWidget {
+  const CalendarScreen({super.key});
+  @override
+  State<CalendarScreen> createState() => _CalendarScreenState();
+}
+
+class _CalendarScreenState extends State<CalendarScreen> {
+  DateTime _monthAnchor = DateTime(DateTime.now().year, DateTime.now().month);
+  DateTime _selected = DateTime.now();
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Calendar')),
+      body: StreamBuilder<List<TaskModel>>(
+        stream: FirestoreService.instance.myTasks(),
+        builder: (context, snap) {
+          final tasks = (snap.data ?? const [])..removeWhere((t) => t.dueAt == null);
+          return Column(children: [
+            _MonthGrid(
+              anchor: _monthAnchor,
+              selected: _selected,
+              hasDue: { for (final t in tasks) DateFormat('yyyy-MM-dd').format(t.dueAt!.toLocal()) : true },
+              onPrev: () => setState(() => _monthAnchor = DateTime(_monthAnchor.year, _monthAnchor.month - 1)),
+              onNext: () => setState(() => _monthAnchor = DateTime(_monthAnchor.year, _monthAnchor.month + 1)),
+              onSelect: (d) => setState(() => _selected = d),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  Text(DateFormat('EEEE, d MMM').format(_selected), style: const TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 8),
+                  ...tasks
+                      .where((t) => DateFormat('yyyy-MM-dd').format(t.dueAt!.toLocal()) == DateFormat('yyyy-MM-dd').format(_selected))
+                      .toList()
+                      ..sort((a,b)=> (a.priority).compareTo(b.priority))
+                      ..map((t) => ListTile(title: Text(t.title), subtitle: Text(t.description ?? ''), trailing: Text(t.tags.join(', ')))).toList(),
+                ],
+              ),
+            )
+          ]);
+        },
+      ),
+    );
+  }
+}
+
+class _MonthGrid extends StatelessWidget {
+  final DateTime anchor; // 1st of month
+  final DateTime selected;
+  final VoidCallback onPrev;
+  final VoidCallback onNext;
+  final void Function(DateTime) onSelect;
+  final Map<String, bool> hasDue; // yyyy-MM-dd → dot
+  const _MonthGrid({required this.anchor, required this.selected, required this.onPrev, required this.onNext, required this.onSelect, required this.hasDue});
+
+  @override
+  Widget build(BuildContext context) {
+    final first = DateTime(anchor.year, anchor.month, 1);
+    final weekdayOfFirst = first.weekday; // 1=Mon
+    final start = first.subtract(Duration(days: weekdayOfFirst - 1));
+    final days = List.generate(42, (i) => DateTime(start.year, start.month, start.day + i));
+
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              IconButton(onPressed: onPrev, icon: const Icon(Icons.chevron_left)),
+              Expanded(child: Center(child: Text(DateFormat('MMMM yyyy').format(anchor), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)))),
+              IconButton(onPressed: onNext, icon: const Icon(Icons.chevron_right)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: const [
+              _Weekday('Mon'), _Weekday('Tue'), _Weekday('Wed'), _Weekday('Thu'), _Weekday('Fri'), _Weekday('Sat'), _Weekday('Sun'),
+            ],
+          ),
+          const SizedBox(height: 8),
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 7, mainAxisSpacing: 6, crossAxisSpacing: 6),
+            itemCount: days.length,
+            itemBuilder: (_, i) {
+              final d = days[i];
+              final isThisMonth = d.month == anchor.month;
+              final isSelected = _sameDay(d, selected);
+              final key = DateFormat('yyyy-MM-dd').format(d);
+              return GestureDetector(
+                onTap: () => onSelect(d),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: isSelected ? Colors.black : Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFEFEFEF)),
+                  ),
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Text('${d.day}', style: TextStyle(color: isSelected ? Colors.white : (isThisMonth ? Colors.black : Colors.black54))),
+                      if (hasDue[key] == true)
+                        Positioned(bottom: 6, child: Container(width: 6, height: 6, decoration: BoxDecoration(color: isSelected ? Colors.white : Colors.black, shape: BoxShape.circle))),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  bool _sameDay(DateTime a, DateTime b) => a.year==b.year && a.month==b.month && a.day==b.day;
+}
+
+class _Weekday extends StatelessWidget {
+  final String label; const _Weekday(this.label);
+  @override
+  Widget build(BuildContext context) => Expanded(child: Center(child: Text(label, style: const TextStyle(color: Colors.black54))));
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Firestore Security Rules (additive fields; same access model)
+# ─────────────────────────────────────────────────────────────────────────────
+// rules_version = '2';
+// service cloud.firestore {
+//   match /databases/{database}/documents {
+//     function isSignedIn() { return request.auth != null; }
+//     function isMember(task) { return isSignedIn() && (request.auth.uid in task.members); }
+//
+//     match /users/{uid} {
+//       allow read: if isSignedIn();
+//       allow write: if request.auth != null && request.auth.uid == uid;
+//     }
+//
+//     match /tasks/{taskId} {
+//       allow read, update, delete: if isMember(resource.data);
+//       allow create: if isSignedIn();
+//
+//       match /subtasks/{subId} {
+//         allow read, create, update, delete: if isMember(get(/databases/$(database)/documents/tasks/$(taskId)).data);
+//       }
+//     }
+//   }
+// }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AndroidManifest additions (android/app/src/main/AndroidManifest.xml)
+# ─────────────────────────────────────────────────────────────────────────────
+# Inside <manifest> add:
+# <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+# <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Minimalist UI notes (Panels vibe)
+# ─────────────────────────────────────────────────────────────────────────────
+# • White canvas, sparse dividers (#EFEFEF), rounded 20dp cards, large type, few colors.
+# • Sort menu (due/priority/created). Calendar icon in AppBar.
+# • Tags as subtle chips; due date as a quiet pill; tiny priority dots.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# End of bundle
+
